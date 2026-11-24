@@ -1,4 +1,4 @@
-// Sprint Sniper v2 — a two-book pump.fun replay bot (agent-fun/replay/v2, Node 22).
+// Sprint Sniper v3 — a two-book pump.fun replay bot (agent-fun/replay/v2, Node 22).
 //
 // The bot paper-trades 10 SOL on a 6-hour pump.fun replay window. Every decision
 // is a pure function of the batches fed in: no clock, no randomness, no I/O, no
@@ -7,43 +7,49 @@
 // tx fee out), so a take-profit fires on money actually bankable, not on a
 // headline price.
 //
-// WHY THESE BOOKS (measured on the dev window, tools/data-peek*.ts):
-//  - v1's mid-range momentum book (buy after a +8..50% run at 20+ real SOL)
-//    LOST in all 32 sweep cells: those coins mean-revert, the median worst
-//    dip within 300 slots is -30%, and only 21.5% ever complete. Deleted.
-//  - Fresh coins are buy-dominated in their first minutes: of coins that
-//    trade within 60 slots of creation, 100% are above their create price
-//    at +60 slots. From the first moment the 1% size cap lets a 0.01+ SOL
-//    buy through (real SOL >= 2), ~70% reach +10% before ever dipping -15%.
-//    That is the DAWN book: buy every fresh launch early, exit fast.
-//  - Coins that reach 50+ real SOL complete (migrate) 62.5% of the time.
-//    That is the SUMMIT book: ride the final leg with a bigger stake.
+// WHAT THE DEV WINDOW TAUGHT (v1/v2 sweeps + tools/data-peek*.ts):
+//  - Mid-range momentum (buy after a +8..50% run at 20+ real SOL) LOSES in
+//    every sweep cell: those coins mean-revert, median worst dip -30% in 300
+//    slots, only 21.5% ever complete. Deleted in v2.
+//  - Fresh launches ARE buy-dominated in their first minutes (~70% reach +10%
+//    before ever dipping -15% from the first-buyable price) — but the harness's
+//    2-slot fill latency eats the whole edge: the decision-to-fill price move
+//    is +12-14% at the median. From the fill price the race is a coin flip
+//    with negative fee drag, in all 48 dawn sweep cells. Dip-buying loses too
+//    (pullbacks keep falling), and no breadth/spike filter rescues it.
+//  - The only structure that scores positive is SUMMIT: big coins (real SOL
+//    >= 20) that are still rising (+5% over 60 slots) with fresh buys, bought
+//    with a 0.25 SOL stake, TP +25% / SL -25% / hold 300. Its edge is thin
+//    and noisy (neighbouring cells flip sign — a few gap-up coins carry it),
+//    so it is played as a positive-skew lottery, not a reliable edge.
+//  - A 0.01 SOL round trip costs ~0.00046 SOL in fees (curve 125 bps/side +
+//    105k lamports tx/order) and the dawn price edge from the fill is ~zero,
+//    so a dawn trade bleeds almost exactly its fee. That makes dawn the
+//    cheapest possible guardrail filler: paced to one entry per 2,500 slots
+//    so it spreads across the whole window instead of front-loading, it buys
+//    the 20-distinct-mint bar for ~0.02 SOL per 6 h window.
 //
-// BOOK 1 — DAWN: fresh launches, bought the moment they are buyable.
-//   Entry: age <= dawnWindowSlots since creation and real SOL >= dawnMinRealSol
-//   (the 1%-of-reserve cap then allows a dawnStakeSol buy). Stake is small on
-//   purpose: most launches still die, so a loss is a scratch and the ~70%
-//   that pop pay for the book. Exit: take-profit +dawnTpBps, hard stop
-//   -dawnSlBps, max hold dawnMaxHoldSlots (about a minute of wall time).
-// BOOK 2 — SUMMIT: coins near migration.
-//   Entry: real SOL >= summitMinRealSol, price not falling over the last
-//   summitLookbackSlots, >= summitMinBuys buys in the last summitBuyWindowSlots.
-//   Stake summitStakeSol. Exit: take-profit +summitTpBps, hard stop
-//   -summitSlBps, max hold summitMaxHoldSlots.
+// BOOK 1 — DAWN (guardrail filler): fresh launches, bought the moment they
+//   are buyable (real SOL >= dawnMinRealSol), stake dawnStakeSol (0.01 SOL,
+//   the guardrail floor), exit fast (TP +dawnTpBps, SL -dawnSlBps, max hold
+//   dawnMaxHoldSlots). Paced to one entry per dawnRefillSlots so the filler
+//   spreads across the whole window, and capped at dawnMaxMints distinct
+//   mints per run as a safety valve.
+// BOOK 2 — SUMMIT (the PnL book): coins with real SOL >= summitMinRealSol
+//   that are still rising (>= summitMinRiseBps over summitLookbackSlots)
+//   with >= summitMinBuys buys in the last summitBuyWindowSlots. Stake
+//   summitStakeSol. Exit: TP +summitTpBps, SL -summitSlBps, max hold
+//   summitMaxHoldSlots.
 //
-// ONE SHOT PER MINT: once a mint has been bought (either book) it is never
-// bought again, so churn cannot eat the edge in fees. A coin skipped only
-// because all 5 position slots were full is NOT marked entered and may be
-// tried again while it is still fresh. At most maxOpenPositions positions
-// may be open (harness cap is 5).
+// ONE SHOT PER MINT PER BOOK: a mint entered by one book may later be entered
+// by the other (different regime), but never twice by the same book. A summit
+// entry is skipped while a dawn position in the same mint is still open.
+// At most maxOpenPositions positions may be open (harness cap is 5).
 //
 // GUARDRAIL MATH: a round trip must buy >= 0.01 SOL on >= 20 distinct mints.
-// The dawn stake (0.02 SOL) clears the 0.01 floor with margin, and dawn
-// enters hundreds of distinct mints per 24 h, so the 20-mint bar is cleared
-// with a wide margin even in a single 6 h quarter. A round trip costs ~125
-// bps of curve fees per side plus 105,000 lamports of tx fee per order, so a
-// 0.02 SOL dawn trade needs roughly +4% just to break even — the +10%-ish
-// take-profit clears that with room.
+// Dawn buys exactly 0.01 SOL on ~40 paced fresh mints per 6 h, and summit
+// adds ~20 more distinct mints per 6 h — the 20-mint bar is cleared with a
+// wide margin even in a single 6 h quarter.
 
 import {
   type Batch,
@@ -62,7 +68,10 @@ export interface Params {
   dawnMaxHoldSlots: number; // forced exit after this many slots
   dawnTrailArmBps: number; // arm the trailing stop at this gain (0 = off)
   dawnTrailBps: number; // exit on this fall from the best net value
+  dawnMaxMints: number; // cap on distinct dawn mints per run (guardrail filler)
+  dawnRefillSlots: number; // slots between dawn entries: paces the filler across the window
   // Summit book: ride coins near migration.
+  summitMinAgeSlots: number; // coin must be at least this old (seasons out one-leg spikes)
   summitMinRealSol: number; // real SOL required at entry
   summitLookbackSlots: number; // slots back for the not-falling check
   summitMinRiseBps: number; // minimum price rise over the lookback
@@ -83,21 +92,24 @@ export interface Params {
 export const DEFAULT_PARAMS: Params = {
   dawnWindowSlots: 120,
   dawnMinRealSol: 2,
-  dawnStakeSol: 0.02,
-  dawnTpBps: 800,
-  dawnSlBps: 2000,
-  dawnMaxHoldSlots: 60,
+  dawnStakeSol: 0.01,
+  dawnTpBps: 400,
+  dawnSlBps: 1000,
+  dawnMaxHoldSlots: 15,
   dawnTrailArmBps: 0,
   dawnTrailBps: 500,
-  summitMinRealSol: 50,
+  dawnMaxMints: 200,
+  dawnRefillSlots: 2500,
+  summitMinAgeSlots: 120,
+  summitMinRealSol: 20,
   summitLookbackSlots: 60,
-  summitMinRiseBps: 0,
+  summitMinRiseBps: 500,
   summitBuyWindowSlots: 40,
   summitMinBuys: 2,
   summitStakeSol: 0.25,
   summitTpBps: 2500,
-  summitSlBps: 2000,
-  summitMaxHoldSlots: 600,
+  summitSlBps: 2500,
+  summitMaxHoldSlots: 300,
   buySlippageBps: 10_000,
   sellSlippageBps: 10_000,
   maxEntriesPerBatch: 4,
@@ -128,7 +140,8 @@ interface CoinTape {
   createdSlot: number | null;
   prices: PriceSample[];
   buys: BuyTick[];
-  entered: boolean;
+  enteredDawn: boolean;
+  enteredSummit: boolean;
 }
 
 interface OpenPosition {
@@ -166,11 +179,15 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
   const P = params;
   const coins = new Map<Pubkey, CoinTape>();
   const open = new Map<Pubkey, OpenPosition>();
+  let dawnMints = 0;
+  // Pacing: the filler must spread across the whole window, not front-load
+  // in the first hour. Earliest slot a dawn entry may be decided at.
+  let nextDawnSlot = -1;
 
   function tapeFor(mint: Pubkey): CoinTape {
     let t = coins.get(mint);
     if (t === undefined) {
-      t = { mint, createdSlot: null, prices: [], buys: [], entered: false };
+      t = { mint, createdSlot: null, prices: [], buys: [], enteredDawn: false, enteredSummit: false };
       coins.set(mint, t);
     }
     return t;
@@ -331,14 +348,26 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
   /** Dawn: fresh, buyable for the first time (real SOL crossed the threshold). */
   function dawnSignal(t: CoinTape, state: BotState, now: number): boolean {
     if (t.createdSlot === null) return false;
+    if (t.enteredDawn) return false;
+    if (dawnMints >= P.dawnMaxMints) return false;
+    if (nextDawnSlot >= 0 && now < nextDawnSlot) return false;
     if (now - t.createdSlot > P.dawnWindowSlots) return false;
     const curve = state.curves.get(t.mint);
     if (curve === undefined || curve.complete) return false;
     return curve.real_quote_reserves >= BigInt(Math.round(P.dawnMinRealSol * LAMPORTS_PER_SOL));
   }
 
-  /** Summit: big, not falling, still being bought. */
+  /** Summit: big, not falling, still being bought — and old enough that the
+   * first spike has had time to fail. A coin that sprints to 20 real SOL in
+   * its first two minutes usually dumps right after; one still rising at
+   * 120+ slots is a different animal. */
   function summitSignal(t: CoinTape, state: BotState, now: number): boolean {
+    if (t.enteredSummit) return false;
+    // Never hold two books' positions in one mint at once: the open map is
+    // keyed by mint and tracks a single book's exit rules.
+    if (open.has(t.mint)) return false;
+    if (t.createdSlot === null) return false;
+    if (now - t.createdSlot < P.summitMinAgeSlots) return false;
     const curve = state.curves.get(t.mint);
     if (curve === undefined || curve.complete) return false;
     if (curve.real_quote_reserves < BigInt(Math.round(P.summitMinRealSol * LAMPORTS_PER_SOL))) return false;
@@ -370,16 +399,28 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
     book: Book,
     stakeSol: number,
   ): OrderInput | null {
-    if (t.entered) return null;
+    if (book === 'dawn' && (t.enteredDawn || dawnMints >= P.dawnMaxMints)) return null;
+    if (book === 'summit' && (t.enteredSummit || open.has(t.mint))) return null;
     if (state.committedPositionCount() >= state.hello.caps.max_open_positions) return null;
     const curve = state.curves.get(t.mint);
     if (curve === undefined || curve.complete) return null;
     const cap = state.maxBuyLamports(t.mint);
     let stake = BigInt(Math.round(stakeSol * LAMPORTS_PER_SOL));
     if (stake > cap) stake = cap;
+    // Safety margin under the harness's 1% cap: our own earlier trades on
+    // this mint shift the offset reserves the harness measures the cap
+    // against, so a stake exactly at the cap can trip max_order_size.
+    const marginCap = (cap * 99n) / 100n;
+    if (stake > marginCap) stake = marginCap;
     if (stake < BigInt(MIN_BUY_LAMPORTS)) return null;
     if (state.freeCashLamports() < stake + BigInt(TX_FEE_LAMPORTS)) return null;
-    t.entered = true;
+    if (book === 'dawn') {
+      t.enteredDawn = true;
+      dawnMints++;
+      nextDawnSlot = batch.slot + P.dawnRefillSlots;
+    } else {
+      t.enteredSummit = true;
+    }
     const latest = t.prices[t.prices.length - 1];
     open.set(t.mint, {
       mint: t.mint,
@@ -403,7 +444,6 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
     for (const mint of touched) {
       if (orders.length >= P.maxEntriesPerBatch) break;
       const t = coins.get(mint)!;
-      if (t.entered) continue;
       if (state.positions.has(mint)) continue;
       // Dawn first: a launch is only fresh once.
       if (dawnSignal(t, state, batch.slot)) {

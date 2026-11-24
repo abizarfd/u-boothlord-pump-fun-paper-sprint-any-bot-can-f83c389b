@@ -32,9 +32,23 @@ ignition -0.03 SOL). The seasoned book buys tops that mean-revert.
 - **SUMMIT** — coins that have already climbed to 50+ real SOL complete
   (migrate) 62.5% of the time on the dev window; ride the final leg with a
   bigger stake. **Verdict: +0.28 SOL on 22 trips/24 h** — positive but too
-  few trips for the guardrail. v3 retunes summit to rq >= 20 (87 trips,
-  +0.44 SOL at TP/SL 2500) and turns dawn into a capped 0.01-SOL guardrail
-  filler at the fee floor.
+  few trips for the guardrail.
+
+## v3 (current) — paced dawn filler + seasoned summit
+
+- **DAWN (filler)** — 0.01 SOL per trade (the guardrail floor), TP +4% /
+  SL -10% / hold 15 slots, paced to one entry per 2,500 slots so it spreads
+  across the window instead of front-loading. Bleed is almost exactly the
+  fee floor (~0.00008 SOL per trip): **-0.0098 SOL over 128 trips/24 h**.
+- **SUMMIT (PnL)** — real SOL >= 20, coin age >= 120 slots (the seasoning
+  filter: coins still rising two minutes after creation are a different
+  animal from one-leg spikes), price +5% over 60 slots, >= 2 buys/40 slots.
+  Stake 0.25 SOL, TP +25% / SL -25% / hold 300 slots. **+0.469 SOL over
+  85 trips/24 h**, carried by a few gap-up winners (best +0.253 SOL).
+  Neighbouring TP/SL cells (2000-2500 / 2500-3000) are all positive; the
+  age-120 peak is sharp (60: -0.65, 90: -0.34, 150: -0.08, 200: -1.45),
+  so the summit edge is honestly thin and noisy — it is played as a
+  positive-skew lottery, not a reliable edge.
 
 One shot per mint per book: a mint entered by one book may later be entered
 by the other, but never twice by the same book. Max 5 open positions
@@ -51,8 +65,12 @@ by the other, but never twice by the same book. Max 5 open positions
 - `tools/backtest.ts` — run the bot on the full dev window with per-6h
   quarter breakdown + determinism double-run.
 - `tools/sweep.ts` — parameter grid sweep over the full dev window.
-- `tools/data-peek.ts`, `tools/data-peek2.ts` — dataset research that found
-  the dawn edge (early coins are buy-dominated; mid-range momentum loses).
+- `tools/analyze.ts` — per-book diagnosis (which book makes/loses money).
+- `tools/smoke.ts` — feed main.ts the wire protocol over stdin, check it
+  answers every batch and exits 0.
+- `tools/data-peek*.ts` — dataset research: the dawn edge and why the 2-slot
+  latency eats it (peek3), why dip-buying loses (peek4), breadth/spike
+  filters (peek5).
 
 ## Dev-window sim (local, `node tools/backtest.ts <kit>`) — v1
 
@@ -64,7 +82,7 @@ by the other, but never twice by the same book. Max 5 open positions
   ignition book is ~breakeven (-0.03 SOL). v2 replaces both books with the
   dawn edge measured in `tools/data-peek2.ts`.
 
-## v2 (dawn + summit, uncommitted defaults at the time of writing)
+## v2 (dawn + summit)
 
 - Net PnL **-0.614 SOL** (24 h), 626 trips, 211 wins, DD 6.3%.
   The dawn book loses in all 48 sweep cells: the 2-slot fill latency eats
@@ -72,6 +90,17 @@ by the other, but never twice by the same book. Max 5 open positions
   `tools/data-peek3.ts`). The summit book (rq >= 50, rising) is positive
   (+0.28 SOL) but only 22 trips/24 h. v3 keeps summit, retunes it to
   rq >= 20, and turns dawn into a capped fee-floor guardrail filler.
+
+## v3 (current) — `node tools/backtest.ts <kit>`
+
+- Net PnL **+0.459 SOL** (24 h dev window), 213 round trips, 87 wins,
+  194 distinct mints, max drawdown **8.1%**, 0 rejected orders, 11 failed
+  txs (2% draw, as designed).
+- Worst 6 h quarter: **44 distinct mints** (guardrail needs >= 20) ✓,
+  per-quarter PnL +0.342 / +0.281 / +0.030 / -0.193 SOL (3 of 4 positive).
+- Determinism: two runs byte-identical net PnL, fills and coins.
+- At 2x fees: -0.380 SOL — the edge is thin; at the competition's stated
+  fees it is positive.
 
 ## License
 
