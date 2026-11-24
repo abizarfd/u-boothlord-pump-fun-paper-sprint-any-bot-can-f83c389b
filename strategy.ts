@@ -1,4 +1,4 @@
-// Sprint Sniper — a two-book pump.fun replay bot (agent-fun/replay/v2, Node 22).
+// Sprint Sniper v2 — a two-book pump.fun replay bot (agent-fun/replay/v2, Node 22).
 //
 // The bot paper-trades 10 SOL on a 6-hour pump.fun replay window. Every decision
 // is a pure function of the batches fed in: no clock, no randomness, no I/O, no
@@ -7,31 +7,43 @@
 // tx fee out), so a take-profit fires on money actually bankable, not on a
 // headline price.
 //
-// BOOK 1 — SEASONED: coins that already have size and keep climbing.
-//   Entry: real SOL >= minRealSol, price +runupMin..+runupMax bps over the last
-//   lookbackSlots, >= minBuys buys in the last buyWindowSlots. Stake stakeSol.
-//   Exit: take-profit +tpBps, hard stop -slBps, max hold maxHoldSlots.
-// BOOK 2 — IGNITION: fresh launches with a crowd forming right after creation.
-//   Entry: within windowSlots of creation, >= minBuyers distinct buyers and
-//   (one buy >= minBigBuySol OR >= minBuyCount buys). Stake is small on purpose:
-//   most fresh launches die, so a loss is a scratch and a runner pays for the
-//   book. Exit: take-profit +tpBps, trailing stop trailBps once armed at
-//   +trailArmBps, hard stop -slBps, max hold maxHoldSlots. Capped at maxMints
-//   distinct mints, so the book cannot eat the whole run.
+// WHY THESE BOOKS (measured on the dev window, tools/data-peek*.ts):
+//  - v1's mid-range momentum book (buy after a +8..50% run at 20+ real SOL)
+//    LOST in all 32 sweep cells: those coins mean-revert, the median worst
+//    dip within 300 slots is -30%, and only 21.5% ever complete. Deleted.
+//  - Fresh coins are buy-dominated in their first minutes: of coins that
+//    trade within 60 slots of creation, 100% are above their create price
+//    at +60 slots. From the first moment the 1% size cap lets a 0.01+ SOL
+//    buy through (real SOL >= 2), ~70% reach +10% before ever dipping -15%.
+//    That is the DAWN book: buy every fresh launch early, exit fast.
+//  - Coins that reach 50+ real SOL complete (migrate) 62.5% of the time.
+//    That is the SUMMIT book: ride the final leg with a bigger stake.
+//
+// BOOK 1 — DAWN: fresh launches, bought the moment they are buyable.
+//   Entry: age <= dawnWindowSlots since creation and real SOL >= dawnMinRealSol
+//   (the 1%-of-reserve cap then allows a dawnStakeSol buy). Stake is small on
+//   purpose: most launches still die, so a loss is a scratch and the ~70%
+//   that pop pay for the book. Exit: take-profit +dawnTpBps, hard stop
+//   -dawnSlBps, max hold dawnMaxHoldSlots (about a minute of wall time).
+// BOOK 2 — SUMMIT: coins near migration.
+//   Entry: real SOL >= summitMinRealSol, price not falling over the last
+//   summitLookbackSlots, >= summitMinBuys buys in the last summitBuyWindowSlots.
+//   Stake summitStakeSol. Exit: take-profit +summitTpBps, hard stop
+//   -summitSlBps, max hold summitMaxHoldSlots.
 //
 // ONE SHOT PER MINT: once a mint has been bought (either book) it is never
-// bought again, so churn cannot eat the edge in fees. At most
-// maxOpenPositions positions may be open (harness cap is 5).
+// bought again, so churn cannot eat the edge in fees. A coin skipped only
+// because all 5 position slots were full is NOT marked entered and may be
+// tried again while it is still fresh. At most maxOpenPositions positions
+// may be open (harness cap is 5).
 //
-// GUARDRAIL MATH (why the stakes are what they are): a round trip must buy
-// >= 0.01 SOL on >= 20 distinct mints. The ignition stake (0.012 SOL) clears
-// the 0.01 floor with margin; the seasoned stake (0.25 SOL) is exactly 1% of
-// the minimum real reserves at entry, i.e. exactly the harness's per-batch
-// max-order size, so it never trips max_order_size. A round trip costs
-// ~125 bps of curve fees per side plus 105,000 lamports of tx fee per order,
-// so a 0.012 SOL ignition trade needs roughly +5% just to break even — the
-// +15% take-profit clears that with room, and the -25% hard stop bounds the
-// downside of each lottery ticket.
+// GUARDRAIL MATH: a round trip must buy >= 0.01 SOL on >= 20 distinct mints.
+// The dawn stake (0.02 SOL) clears the 0.01 floor with margin, and dawn
+// enters hundreds of distinct mints per 24 h, so the 20-mint bar is cleared
+// with a wide margin even in a single 6 h quarter. A round trip costs ~125
+// bps of curve fees per side plus 105,000 lamports of tx fee per order, so a
+// 0.02 SOL dawn trade needs roughly +4% just to break even — the +10%-ish
+// take-profit clears that with room.
 
 import {
   type Batch,
@@ -41,29 +53,25 @@ import {
 } from './vendor/makefun-bot.ts';
 
 export interface Params {
-  // Seasoned book.
-  seasonedMinRealSol: number; // SOL of real reserves required at entry
-  seasonedLookbackSlots: number; // slots back for the run-up measurement
-  seasonedRunupMinBps: number; // price rise over the lookback, lower bound
-  seasonedRunupMaxBps: number; // price rise over the lookback, upper bound
-  seasonedBuyWindowSlots: number; // recent-buy window
-  seasonedMinBuys: number; // buys inside that window
-  seasonedStakeSol: number; // SOL per seasoned entry
-  seasonedTpBps: number; // take-profit, in bps of net close value vs cost
-  seasonedSlBps: number; // hard stop, in bps of net close value vs cost
-  seasonedMaxHoldSlots: number; // forced exit after this many slots
-  // Ignition book.
-  ignitionWindowSlots: number; // slots after creation during which entry is allowed
-  ignitionMinBuyers: number; // distinct buyers since creation
-  ignitionMinBigBuySol: number; // one single buy at least this big (SOL)
-  ignitionMinBuyCount: number; // ...or at least this many buys since creation
-  ignitionStakeSol: number; // SOL per ignition entry
-  ignitionTpBps: number;
-  ignitionTrailArmBps: number; // arm the trailing stop at this gain
-  ignitionTrailBps: number; // exit on this fall from the best net value
-  ignitionSlBps: number;
-  ignitionMaxHoldSlots: number;
-  ignitionMaxMints: number; // cap on distinct ignition mints per run
+  // Dawn book: buy fresh launches the moment the size cap allows it.
+  dawnWindowSlots: number; // slots after creation during which entry is allowed
+  dawnMinRealSol: number; // real SOL required at entry (cap = 1% of this)
+  dawnStakeSol: number; // SOL per dawn entry (clamped by the 1% cap)
+  dawnTpBps: number; // take-profit, in bps of net close value vs cost
+  dawnSlBps: number; // hard stop, in bps of net close value vs cost
+  dawnMaxHoldSlots: number; // forced exit after this many slots
+  dawnTrailArmBps: number; // arm the trailing stop at this gain (0 = off)
+  dawnTrailBps: number; // exit on this fall from the best net value
+  // Summit book: ride coins near migration.
+  summitMinRealSol: number; // real SOL required at entry
+  summitLookbackSlots: number; // slots back for the not-falling check
+  summitMinRiseBps: number; // minimum price rise over the lookback
+  summitBuyWindowSlots: number; // recent-buy window
+  summitMinBuys: number; // buys inside that window
+  summitStakeSol: number; // SOL per summit entry
+  summitTpBps: number;
+  summitSlBps: number;
+  summitMaxHoldSlots: number;
   // Plumbing.
   buySlippageBps: number;
   sellSlippageBps: number;
@@ -73,27 +81,23 @@ export interface Params {
 }
 
 export const DEFAULT_PARAMS: Params = {
-  seasonedMinRealSol: 25,
-  seasonedLookbackSlots: 60,
-  seasonedRunupMinBps: 800,
-  seasonedRunupMaxBps: 5000,
-  seasonedBuyWindowSlots: 40,
-  seasonedMinBuys: 3,
-  seasonedStakeSol: 0.25,
-  seasonedTpBps: 1800,
-  seasonedSlBps: 2500,
-  seasonedMaxHoldSlots: 400,
-  ignitionWindowSlots: 90,
-  ignitionMinBuyers: 4,
-  ignitionMinBigBuySol: 0.5,
-  ignitionMinBuyCount: 8,
-  ignitionStakeSol: 0.012,
-  ignitionTpBps: 1500,
-  ignitionTrailArmBps: 800,
-  ignitionTrailBps: 800,
-  ignitionSlBps: 2500,
-  ignitionMaxHoldSlots: 300,
-  ignitionMaxMints: 60,
+  dawnWindowSlots: 120,
+  dawnMinRealSol: 2,
+  dawnStakeSol: 0.02,
+  dawnTpBps: 800,
+  dawnSlBps: 2000,
+  dawnMaxHoldSlots: 60,
+  dawnTrailArmBps: 0,
+  dawnTrailBps: 500,
+  summitMinRealSol: 50,
+  summitLookbackSlots: 60,
+  summitMinRiseBps: 0,
+  summitBuyWindowSlots: 40,
+  summitMinBuys: 2,
+  summitStakeSol: 0.25,
+  summitTpBps: 2500,
+  summitSlBps: 2000,
+  summitMaxHoldSlots: 600,
   buySlippageBps: 10_000,
   sellSlippageBps: 10_000,
   maxEntriesPerBatch: 4,
@@ -106,7 +110,7 @@ const TX_FEE_LAMPORTS = 105_000; // base 5,000 + priority 100,000 per order
 const CURVE_FEE_BPS = 125; // protocol 95 + creator 30 bps fallback, per side
 const BPS = 10_000;
 
-type Book = 'seasoned' | 'ignition';
+type Book = 'dawn' | 'summit';
 
 interface PriceSample {
   slot: number;
@@ -136,6 +140,13 @@ interface OpenPosition {
   peakPrice: number; // best price seen while held (trailing-stop reference)
 }
 
+export interface StrategyHooks {
+  /** Called whenever a buy order is decided (before the harness fills it). */
+  onBuy?: (info: { mint: Pubkey; book: Book; slot: number; stakeLamports: bigint }) => void;
+  /** Called whenever a sell order is decided. */
+  onSell?: (info: { mint: Pubkey; book: Book; slot: number; reason: string }) => void;
+}
+
 function curvePrice(vq: bigint, vt: bigint): number {
   if (vt === 0n) return 0;
   return Number(vq) / Number(vt);
@@ -151,18 +162,10 @@ function netCloseValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
   return net > 0n ? net : 0n;
 }
 
-export interface StrategyHooks {
-  /** Called whenever a buy order is decided (before the harness fills it). */
-  onBuy?: (info: { mint: Pubkey; book: Book; slot: number; stakeLamports: bigint }) => void;
-  /** Called whenever a sell order is decided. */
-  onSell?: (info: { mint: Pubkey; book: Book; slot: number; reason: string }) => void;
-}
-
 export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyHooks = {}) {
   const P = params;
   const coins = new Map<Pubkey, CoinTape>();
   const open = new Map<Pubkey, OpenPosition>();
-  let ignitionMints = 0;
 
   function tapeFor(mint: Pubkey): CoinTape {
     let t = coins.get(mint);
@@ -232,7 +235,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
         const cv = closeValue(state, mint);
         open.set(mint, {
           mint,
-          book: 'seasoned',
+          book: 'summit',
           openedSlot: state.slot,
           entryPrice: cv !== null ? cv.price : 0,
           peakNetLamports: 0n,
@@ -281,9 +284,11 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
       const cost = pos.cost_lamports;
       if (cv.net > op.peakNetLamports) op.peakNetLamports = cv.net;
       if (cv.price > op.peakPrice) op.peakPrice = cv.price;
-      const tpBps = op.book === 'seasoned' ? P.seasonedTpBps : P.ignitionTpBps;
-      const slBps = op.book === 'seasoned' ? P.seasonedSlBps : P.ignitionSlBps;
-      const maxHold = op.book === 'seasoned' ? P.seasonedMaxHoldSlots : P.ignitionMaxHoldSlots;
+      const tpBps = op.book === 'dawn' ? P.dawnTpBps : P.summitTpBps;
+      const slBps = op.book === 'dawn' ? P.dawnSlBps : P.summitSlBps;
+      const maxHold = op.book === 'dawn' ? P.dawnMaxHoldSlots : P.summitMaxHoldSlots;
+      const trailArm = op.book === 'dawn' ? P.dawnTrailArmBps : 0;
+      const trailBps = op.book === 'dawn' ? P.dawnTrailBps : 0;
       // Exit ratio in bps. 'value' compares net close value to cost (both
       // include fees); 'price' compares the curve price to the entry price.
       let ratioBps: number;
@@ -303,10 +308,10 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
       } else if (batch.slot - op.openedSlot >= maxHold) {
         exit = true;
         reason = 'hold';
-      } else if (op.book === 'ignition' && ratioBps >= BPS + P.ignitionTrailArmBps) {
+      } else if (trailArm > 0 && ratioBps >= BPS + trailArm) {
         // Trailing stop, armed once the position is up trailArmBps: a fall of
         // trailBps from the best net value seen exits.
-        const trailFloor = (op.peakNetLamports * BigInt(BPS - P.ignitionTrailBps)) / BigInt(BPS);
+        const trailFloor = (op.peakNetLamports * BigInt(BPS - trailBps)) / BigInt(BPS);
         if (cv.net <= trailFloor) {
           exit = true;
           reason = 'trail';
@@ -323,12 +328,21 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
     return orders;
   }
 
-  function seasonedSignal(t: CoinTape, state: BotState, now: number): boolean {
+  /** Dawn: fresh, buyable for the first time (real SOL crossed the threshold). */
+  function dawnSignal(t: CoinTape, state: BotState, now: number): boolean {
+    if (t.createdSlot === null) return false;
+    if (now - t.createdSlot > P.dawnWindowSlots) return false;
     const curve = state.curves.get(t.mint);
     if (curve === undefined || curve.complete) return false;
-    if (curve.real_quote_reserves < BigInt(Math.round(P.seasonedMinRealSol * LAMPORTS_PER_SOL))) return false;
-    // Price `lookbackSlots` ago: the latest sample at or before that slot.
-    const horizon = now - P.seasonedLookbackSlots;
+    return curve.real_quote_reserves >= BigInt(Math.round(P.dawnMinRealSol * LAMPORTS_PER_SOL));
+  }
+
+  /** Summit: big, not falling, still being bought. */
+  function summitSignal(t: CoinTape, state: BotState, now: number): boolean {
+    const curve = state.curves.get(t.mint);
+    if (curve === undefined || curve.complete) return false;
+    if (curve.real_quote_reserves < BigInt(Math.round(P.summitMinRealSol * LAMPORTS_PER_SOL))) return false;
+    const horizon = now - P.summitLookbackSlots;
     let old: PriceSample | null = null;
     for (const s of t.prices) {
       if (s.slot <= horizon) old = s;
@@ -338,29 +352,15 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
     const latest = t.prices[t.prices.length - 1]!;
     if (latest.price <= 0) return false;
     const riseBps = ((latest.price - old.price) / old.price) * BPS;
-    if (riseBps < P.seasonedRunupMinBps || riseBps > P.seasonedRunupMaxBps) return false;
+    if (riseBps < P.summitMinRiseBps) return false;
     let buys = 0;
-    const buyFloor = now - P.seasonedBuyWindowSlots;
+    const buyFloor = now - P.summitBuyWindowSlots;
     for (let i = t.buys.length - 1; i >= 0; i--) {
       if (t.buys[i]!.slot <= buyFloor) break;
       buys++;
-      if (buys >= P.seasonedMinBuys) break;
+      if (buys >= P.summitMinBuys) break;
     }
-    return buys >= P.seasonedMinBuys;
-  }
-
-  function ignitionSignal(t: CoinTape, now: number): boolean {
-    if (t.createdSlot === null) return false;
-    if (now - t.createdSlot > P.ignitionWindowSlots) return false;
-    if (ignitionMints >= P.ignitionMaxMints) return false;
-    const buyers = new Set<string>();
-    let big = false;
-    for (const b of t.buys) {
-      buyers.add(b.user);
-      if (b.sol >= P.ignitionMinBigBuySol) big = true;
-    }
-    if (buyers.size < P.ignitionMinBuyers) return false;
-    return big || t.buys.length >= P.ignitionMinBuyCount;
+    return buys >= P.summitMinBuys;
   }
 
   function tryBuy(
@@ -380,7 +380,6 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
     if (stake < BigInt(MIN_BUY_LAMPORTS)) return null;
     if (state.freeCashLamports() < stake + BigInt(TX_FEE_LAMPORTS)) return null;
     t.entered = true;
-    if (book === 'ignition') ignitionMints++;
     const latest = t.prices[t.prices.length - 1];
     open.set(t.mint, {
       mint: t.mint,
@@ -406,14 +405,14 @@ export function createStrategy(params: Params = DEFAULT_PARAMS, hooks: StrategyH
       const t = coins.get(mint)!;
       if (t.entered) continue;
       if (state.positions.has(mint)) continue;
-      // Ignition first: a fresh launch is only fresh once.
-      if (ignitionSignal(t, batch.slot)) {
-        const order = tryBuy(state, batch, t, 'ignition', P.ignitionStakeSol);
+      // Dawn first: a launch is only fresh once.
+      if (dawnSignal(t, state, batch.slot)) {
+        const order = tryBuy(state, batch, t, 'dawn', P.dawnStakeSol);
         if (order !== null) orders.push(order);
         continue;
       }
-      if (seasonedSignal(t, state, batch.slot)) {
-        const order = tryBuy(state, batch, t, 'seasoned', P.seasonedStakeSol);
+      if (summitSignal(t, state, batch.slot)) {
+        const order = tryBuy(state, batch, t, 'summit', P.summitStakeSol);
         if (order !== null) orders.push(order);
       }
     }

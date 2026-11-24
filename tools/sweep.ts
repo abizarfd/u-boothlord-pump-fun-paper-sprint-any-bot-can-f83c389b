@@ -1,8 +1,8 @@
 // Parameter sweep over the full dev window. Loads the dataset once, then runs
 // a grid of param sets in-process and prints the best cells by net PnL.
 //
-//   node tools/sweep.ts <kit dir> ignition   (ignition book alone)
-//   node tools/sweep.ts <kit dir> seasoned   (seasoned book alone)
+//   node tools/sweep.ts <kit dir> dawn     (dawn book alone)
+//   node tools/sweep.ts <kit dir> summit   (summit book alone)
 //
 // Each line: net PnL, trips, wins, distinct coins, worst 6h-quarter distinct
 // coins, max drawdown. Prefer flat regions (several neighbouring cells good)
@@ -14,8 +14,8 @@ import { loadDataset, makeHello, phaseSeed, simulate } from './sim.ts';
 const COMP = 'u-boothlord-pump-fun-paper-sprint-any-bot-can-f83c389b';
 const kit = process.argv[2];
 const mode = process.argv[3];
-if (kit === undefined || (mode !== 'ignition' && mode !== 'seasoned')) {
-  console.error('usage: node tools/sweep.ts <kit dir> ignition|seasoned');
+if (kit === undefined || (mode !== 'dawn' && mode !== 'summit')) {
+  console.error('usage: node tools/sweep.ts <kit dir> dawn|summit');
   process.exit(2);
 }
 const ds = loadDataset(kit);
@@ -58,21 +58,20 @@ function run(label: string, overrides: Partial<Params>): Row {
 }
 
 const rows: Row[] = [];
-if (mode === 'ignition') {
-  for (const maxHold of [60, 120, 300]) {
-    for (const tp of [1000, 1500, 2000]) {
-      for (const trail of [400, 800, 1500]) {
-        for (const buyers of [3, 4, 5]) {
-          for (const bigBuy of [0.3, 0.5, 1.0]) {
+if (mode === 'dawn') {
+  for (const minReal of [1, 2, 5]) {
+    for (const stake of [0.02, 0.05]) {
+      for (const tp of [600, 1000]) {
+        for (const sl of [1500, 2500]) {
+          for (const hold of [30, 60]) {
             rows.push(
-              run(`hold${maxHold} tp${tp} trail${trail} buyers${buyers} big${bigBuy}`, {
-                seasonedStakeSol: 0,
-                ignitionMaxHoldSlots: maxHold,
-                ignitionTpBps: tp,
-                ignitionTrailBps: trail,
-                ignitionTrailArmBps: trail,
-                ignitionMinBuyers: buyers,
-                ignitionMinBigBuySol: bigBuy,
+              run(`minReal${minReal} stake${stake} tp${tp} sl${sl} hold${hold}`, {
+                summitStakeSol: 0,
+                dawnMinRealSol: minReal,
+                dawnStakeSol: stake,
+                dawnTpBps: tp,
+                dawnSlBps: sl,
+                dawnMaxHoldSlots: hold,
               }),
             );
           }
@@ -81,22 +80,19 @@ if (mode === 'ignition') {
     }
   }
 } else {
-  for (const exitMode of ['value', 'price'] as const) {
-    for (const runupMin of [800, 2000]) {
-      for (const tp of [1500, 2500]) {
-        for (const sl of [1500, 2500]) {
-          for (const maxHold of [150, 300]) {
-            rows.push(
-              run(`${exitMode} runup${runupMin} tp${tp} sl${sl} hold${maxHold}`, {
-                ignitionStakeSol: 0,
-                exitMode,
-                seasonedRunupMinBps: runupMin,
-                seasonedTpBps: tp,
-                seasonedSlBps: sl,
-                seasonedMaxHoldSlots: maxHold,
-              }),
-            );
-          }
+  for (const tp of [2000, 2500, 3000]) {
+    for (const sl of [1500, 2000, 3000]) {
+      for (const hold of [300, 600]) {
+        for (const minRise of [0, 500]) {
+          rows.push(
+            run(`tp${tp} sl${sl} hold${hold} minRise${minRise}`, {
+              dawnStakeSol: 0,
+              summitTpBps: tp,
+              summitSlBps: sl,
+              summitMaxHoldSlots: hold,
+              summitMinRiseBps: minRise,
+            }),
+          );
         }
       }
     }

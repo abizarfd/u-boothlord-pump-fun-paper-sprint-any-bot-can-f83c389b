@@ -54,7 +54,7 @@ for (const t of r.trips) {
     stake: buy?.stake ?? 0n,
   });
 }
-for (const book of ['seasoned', 'ignition', '?']) {
+for (const book of ['dawn', 'summit', '?']) {
   const rs = rows.filter((x) => x.book === book);
   if (rs.length === 0) continue;
   const pnl = rs.reduce((a, x) => a + x.pnl, 0n);
@@ -72,9 +72,9 @@ const reasonCount = new Map<string, number>();
 for (const s of sells) reasonCount.set(s.reason, (reasonCount.get(s.reason) ?? 0) + 1);
 console.log('exit reasons:', JSON.stringify(Object.fromEntries(reasonCount)));
 // Buys that never became trips (failed/rejected/force-closed without trip record).
-console.log(`buys decided: ${buys.length} (${buys.filter((b) => b.book === 'seasoned').length} seasoned, ${buys.filter((b) => b.book === 'ignition').length} ignition)`);
+console.log(`buys decided: ${buys.length} (${buys.filter((b) => b.book === 'dawn').length} dawn, ${buys.filter((b) => b.book === 'summit').length} summit)`);
 // Hold-time histogram for ignition trips.
-const ig = rows.filter((x) => x.book === 'ignition');
+const ig = rows.filter((x) => x.book === 'dawn');
 if (ig.length > 0) {
   const buckets = [0, 10, 30, 100, 300, 1e9];
   const hist = buckets
@@ -86,5 +86,5 @@ if (ig.length > 0) {
       return `${lo}-${hi === 1e9 ? '+' : hi}: n=${n} pnl=${sol(pnl)}`;
     })
     .join(' | ');
-  console.log('ignition hold histogram:', hist);
+  console.log('dawn hold histogram:', hist);
 }
